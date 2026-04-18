@@ -1,0 +1,32 @@
+#!/bin/ash
+
+fatal() {
+  echo "$*" >&2
+  exit 1
+}
+
+# Prevent loading multiple environments in the same shell session.
+[ -z "${RESTIC_ENVIRONMENT_NAME:-}" ] || fatal "restic environment '${RESTIC_ENVIRONMENT_NAME}' is already loaded"
+
+RESTIC_ENVIRONMENT_NAME="${1:-}"
+[ -n "${RESTIC_ENVIRONMENT_NAME}" ] || fatal "usage: $(basename "$0") <environment> [command ...]"
+
+RESTIC_ENVIRONMENT_PATH="/run/secrets/restic_${RESTIC_ENVIRONMENT_NAME}"
+[ -f "${RESTIC_ENVIRONMENT_PATH}" ] || fatal "restic environment not found: ${RESTIC_ENVIRONMENT_NAME} (expected ${RESTIC_ENVIRONMENT_PATH})"
+
+export RESTIC_ENVIRONMENT_NAME RESTIC_ENVIRONMENT_PATH
+
+set -a
+. "${RESTIC_ENVIRONMENT_PATH}"
+set +a
+
+export PS1="(${RESTIC_ENVIRONMENT_NAME}) ${PS1:-\$ }"
+
+shift
+
+if [ "$#" -gt 0 ]
+then
+  exec "$@"
+else
+  exec /bin/ash
+fi

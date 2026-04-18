@@ -1,0 +1,332 @@
+#!/bin/ash
+
+set -o pipefail
+umask 077
+
+info() {
+  echo "$(basename "$0") [$(date +'%Y-%m-%d %H:%M:%S %Z')]  INFO: $*" >&2
+}
+
+warn() {
+  echo "$(basename "$0") [$(date +'%Y-%m-%d %H:%M:%S %Z')]  WARN: $*" >&2
+}
+
+fatal() {
+  echo "$(basename "$0") [$(date +'%Y-%m-%d %H:%M:%S %Z')] FATAL: $*" >&2
+  exit 1
+}
+
+BACKUP_SOURCE="${BACKUP_SOURCE:-/mnt}"
+BACKUP_DATABASES_PATH="${BACKUP_SOURCE}/databases"
+BACKUP_LOCKFILE_PATH="/run/lock/backup.lock"
+
+cleanup_database_exports() {
+  [ -d "${BACKUP_DATABASES_PATH}" ] || return 0
+
+  # The staging directory may be a bind mount (tmpfs/zram); clear contents rather than remove it.
+  if mountpoint -q "${BACKUP_DATABASES_PATH}"
+  then
+    info "clearing database exports directory ${BACKUP_DATABASES_PATH}"
+    find "${BACKUP_DATABASES_PATH}" -mindepth 1 -delete || warn "failed to clear database exports directory ${BACKUP_DATABASES_PATH}"
+  else
+    info "removing database exports directory ${BACKUP_DATABASES_PATH}"
+    rm -r "${BACKUP_DATABASES_PATH}" || warn "failed to remove database exports directory ${BACKUP_DATABASES_PATH}"
+  fi
+}
+
+cleanup_lockfile() {
+  [ -e "${BACKUP_LOCKFILE_PATH}" ] || return 0
+
+  flock -u 9 2>/dev/null || true
+}
+
+cleanup() {
+  cleanup_database_exports
+  cleanup_lockfile
+}
+
+[ "$(id -u)" -eq 0 ] || fatal "superuser privileges are required to perform a backup"
+
+info "acquiring lock on ${BACKUP_LOCKFILE_PATH}"
+mkdir -p "$(dirname "${BACKUP_LOCKFILE_PATH}")" || fatal "failed to create lock directory $(dirname "${BACKUP_LOCKFILE_PATH}")"
+exec 9>"${BACKUP_LOCKFILE_PATH}"
+flock -x -n 9 || fatal "another backup is already running"
+
+echo "$$" > "${BACKUP_LOCKFILE_PATH}"
+
+trap cleanup INT TERM EXIT
+
+mkdir -p "${BACKUP_SOURCE}" || fatal "failed to create base backup directory ${BACKUP_SOURCE}"
+
+if [ -d "${BACKUP_DATABASES_PATH}" ]
+then
+  info "clearing database exports directory ${BACKUP_DATABASES_PATH}"
+  find "${BACKUP_DATABASES_PATH}" -mindepth 1 -delete || fatal "failed to clear database exports directory ${BACKUP_DATABASES_PATH}"
+else
+  info "creating temporary database exports directory ${BACKUP_DATABASES_PATH}"
+  mkdir -p "${BACKUP_DATABASES_PATH}" || fatal "failed to create temporary database exports directory ${BACKUP_DATABASES_PATH}"
+fi
+
+if command -v mariadb-dump >/dev/null 2>&1
+then
+  for environment_path in /run/secrets/mariadb_*
+  do
+    [ -f "${environment_path}" ] || continue
+
+    environment_name="$(basename "${environment_path}" | sed 's/^mariadb_//')"
+    environment_output_path="${BACKUP_DATABASES_PATH}/mariadb/${environment_name}"
+
+    info "backing up MariaDB environment '${environment_name}'"
+    mkdir -p "${environment_output_path}" || fatal "failed to create MariaDB backup directory ${environment_output_path}"
+
+    (
+      set -a
+      . "${environment_path}"
+      set +a
+
+      [ -n "${MARIADB_HOST:-}" ] || fatal "'MARIADB_HOST' is not set in environment '${environment_name}'"
+      [ -n "${MARIADB_PORT:-}" ] || fatal "'MARIADB_PORT' is not set in environment '${environment_name}'"
+      [ -n "${MARIADB_USER:-}" ] || fatal "'MARIADB_USER' is not set in environment '${environment_name}'"
+      [ -n "${MARIADB_PASSWORD:-}" ] || fatal "'MARIADB_PASSWORD' is not set in environment '${environment_name}'"
+
+      # Pass the password via env so it does not appear in `ps`.
+      export MYSQL_PWD="${MARIADB_PASSWORD}"
+
+      if [ -n "${MARIADB_DATABASES:-}" ]
+      then
+        [ -n "${MARIADB_SKIP_DEFAULT_DATABASES:-}" ] || MARIADB_SKIP_DEFAULT_DATABASES="false"
+      else
+        [ -n "${MARIADB_SKIP_DEFAULT_DATABASES:-}" ] || MARIADB_SKIP_DEFAULT_DATABASES="true"
+
+        info "discovering MariaDB databases for environment '${environment_name}'"
+        MARIADB_DATABASES="$(
+          mariadb \
+            --host="${MARIADB_HOST}" \
+            --port="${MARIADB_PORT}" \
+            --user="${MARIADB_USER}" \
+            --skip-ssl-verify-server-cert \
+            --raw \
+            --silent \
+            --skip-column-names \
+            --execute 'SHOW DATABASES'
+        )" || fatal "failed to discover MariaDB databases for environment '${environment_name}'"
+      fi
+
+      for database in $MARIADB_DATABASES
+      do
+        case "${MARIADB_SKIP_DEFAULT_DATABASES}" in
+          true|yes|1)
+            case "${database}" in
+              information_schema|performance_schema|sys|mysql)
+                continue
+                ;;
+            esac
+            ;;
+        esac
+
+        environment_database_path="${environment_output_path}/${database}.sql"
+        info "exporting MariaDB database '${database}' to ${environment_database_path}"
+        # --skip-ssl-verify-server-cert silences the MariaDB 11.1+ warning about non-TLS password auth on trusted networks.
+        mariadb-dump \
+          --host="${MARIADB_HOST}" \
+          --port="${MARIADB_PORT}" \
+          --user="${MARIADB_USER}" \
+          --skip-ssl-verify-server-cert \
+          --single-transaction \
+          --quick \
+          --order-by-primary \
+          --routines \
+          --triggers \
+          --events \
+          --no-tablespaces \
+          --skip-dump-date \
+          --skip-comments \
+          "${database}" > "${environment_database_path}" \
+          || fatal "failed to export MariaDB database '${database}' for environment '${environment_name}'"
+      done
+    # Halt on dump failure — don't ship a partial/corrupt staging tree to destinations.
+    ) || exit "$?"
+  done
+fi
+
+if command -v pg_dump >/dev/null 2>&1
+then
+  for environment_path in /run/secrets/postgresql_*
+  do
+    [ -f "${environment_path}" ] || continue
+
+    environment_name="$(basename "${environment_path}" | sed 's/^postgresql_//')"
+    environment_output_path="${BACKUP_DATABASES_PATH}/postgresql/${environment_name}"
+
+    info "backing up PostgreSQL environment '${environment_name}'"
+    mkdir -p "${environment_output_path}" || fatal "failed to create PostgreSQL backup directory ${environment_output_path}"
+
+    (
+      set -a
+      . "${environment_path}"
+      set +a
+
+      [ -n "${PGHOST:-}" ] || fatal "'PGHOST' is not set in environment '${environment_name}'"
+      [ -n "${PGPORT:-}" ] || fatal "'PGPORT' is not set in environment '${environment_name}'"
+      [ -n "${PGUSER:-}" ] || fatal "'PGUSER' is not set in environment '${environment_name}'"
+      [ -n "${PGPASSWORD:-}" ] || fatal "'PGPASSWORD' is not set in environment '${environment_name}'"
+      [ -n "${PGDATABASE:-}" ] || fatal "'PGDATABASE' is not set in environment '${environment_name}'"
+
+      if [ -n "${PGDATABASES:-}" ]
+      then
+        [ -n "${POSTGRES_SKIP_DEFAULT_DATABASES:-}" ] || POSTGRES_SKIP_DEFAULT_DATABASES="false"
+      else
+        [ -n "${POSTGRES_SKIP_DEFAULT_DATABASES:-}" ] || POSTGRES_SKIP_DEFAULT_DATABASES="true"
+
+        info "discovering PostgreSQL databases for environment '${environment_name}'"
+        PGDATABASES="$(
+          psql \
+            --no-align \
+            --tuples-only \
+            --command 'SELECT datname FROM pg_database WHERE datistemplate = false'
+        )" || fatal "failed to discover PostgreSQL databases for environment '${environment_name}'"
+      fi
+
+      for database in $PGDATABASES
+      do
+        case "${POSTGRES_SKIP_DEFAULT_DATABASES}" in
+          true|yes|1)
+            case "${database}" in
+              postgres|template0|template1)
+                continue
+                ;;
+            esac
+            ;;
+        esac
+
+        environment_database_path="${environment_output_path}/${database}.dump"
+        info "exporting PostgreSQL database '${database}' to ${environment_database_path}"
+        pg_dump \
+          --no-comments \
+          --no-owner \
+          --no-privileges \
+          --format=custom \
+          --file="${environment_database_path}" \
+          "${database}" \
+          || fatal "failed to export PostgreSQL database '${database}' for environment '${environment_name}'"
+      done
+    # Halt on dump failure — don't ship a partial/corrupt staging tree to destinations.
+    ) || exit "$?"
+  done
+fi
+
+BACKUP_EXIT_CODE=0
+
+for environment_path in /run/secrets/restic_*
+do
+  [ -f "${environment_path}" ] || continue
+
+  environment_name="$(basename "${environment_path}" | sed 's/^restic_//')"
+
+  (
+    set -a
+    . "${environment_path}"
+    set +a
+
+    [ -n "${RESTIC_REPOSITORY:-}" ] || fatal "'RESTIC_REPOSITORY' is not set in environment '${environment_name}'"
+
+    # cd so `restic backup .` records paths relative to cwd — lets restores land anywhere.
+    cd "${BACKUP_SOURCE}" || fatal "failed to change working directory to ${BACKUP_SOURCE}"
+
+    info "backing up to restic repository '${environment_name}' (${RESTIC_REPOSITORY})"
+    # --group-by 'tags,paths' overrides restic's default `host,paths` grouping — container hostnames are ephemeral.
+    restic backup --quiet --tag automated --group-by 'tags,paths' . \
+      || fatal "failed to back up to restic repository '${environment_name}'"
+
+    if [ -n "${RESTIC_KEEP_LAST:-}${RESTIC_KEEP_HOURLY:-}${RESTIC_KEEP_DAILY:-}${RESTIC_KEEP_WEEKLY:-}${RESTIC_KEEP_MONTHLY:-}${RESTIC_KEEP_YEARLY:-}${RESTIC_KEEP_WITHIN:-}" ]
+    then
+      set --
+      [ -n "${RESTIC_KEEP_LAST:-}" ] && set -- "$@" --keep-last "${RESTIC_KEEP_LAST}"
+      [ -n "${RESTIC_KEEP_HOURLY:-}" ] && set -- "$@" --keep-hourly "${RESTIC_KEEP_HOURLY}"
+      [ -n "${RESTIC_KEEP_DAILY:-}" ] && set -- "$@" --keep-daily "${RESTIC_KEEP_DAILY}"
+      [ -n "${RESTIC_KEEP_WEEKLY:-}" ] && set -- "$@" --keep-weekly "${RESTIC_KEEP_WEEKLY}"
+      [ -n "${RESTIC_KEEP_MONTHLY:-}" ] && set -- "$@" --keep-monthly "${RESTIC_KEEP_MONTHLY}"
+      [ -n "${RESTIC_KEEP_YEARLY:-}" ] && set -- "$@" --keep-yearly "${RESTIC_KEEP_YEARLY}"
+      [ -n "${RESTIC_KEEP_WITHIN:-}" ] && set -- "$@" --keep-within "${RESTIC_KEEP_WITHIN}"
+
+      info "applying retention policy to restic repository '${environment_name}'"
+      # --tag automated scopes retention to pipeline snapshots; manually-tagged pins are untouched.
+      restic forget --quiet --tag automated --group-by 'tags,paths' "$@" \
+        || fatal "failed to apply retention policy to restic repository '${environment_name}'"
+    fi
+  ) || BACKUP_EXIT_CODE=2
+done
+
+for environment_path in /run/secrets/rsync_*
+do
+  [ -f "${environment_path}" ] || continue
+
+  environment_name="$(basename "${environment_path}" | sed 's/^rsync_//')"
+
+  (
+    set -a
+    . "${environment_path}"
+    set +a
+
+    [ -n "${RSYNC_DESTINATION:-}" ] || fatal "'RSYNC_DESTINATION' is not set in environment '${environment_name}'"
+
+    cd "${BACKUP_SOURCE}" || fatal "failed to change working directory to ${BACKUP_SOURCE}"
+
+    info "mirroring to rsync destination '${environment_name}' (${RSYNC_DESTINATION})"
+    rsync \
+      --quiet \
+      --archive \
+      --no-compress \
+      --delete \
+      --delete-before \
+      --numeric-ids \
+      --human-readable \
+      -e "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/run/secrets/ssh_known_hosts" \
+      ./ "${RSYNC_DESTINATION}" \
+      || fatal "failed to mirror to rsync destination '${environment_name}'"
+  ) || BACKUP_EXIT_CODE=2
+done
+
+for environment_path in /run/secrets/rclone_*
+do
+  [ -f "${environment_path}" ] || continue
+
+  environment_name="$(basename "${environment_path}" | sed 's/^rclone_//')"
+
+  (
+    set -a
+    . "${environment_path}"
+    set +a
+
+    [ -n "${RCLONE_DESTINATION:-}" ] || fatal "'RCLONE_DESTINATION' is not set in environment '${environment_name}'"
+
+    info "mirroring ${BACKUP_SOURCE} to rclone destination '${environment_name}' (${RCLONE_DESTINATION})"
+    rclone sync "${BACKUP_SOURCE}" "${RCLONE_DESTINATION}" \
+      || fatal "failed to mirror to rclone destination '${environment_name}'"
+  ) || BACKUP_EXIT_CODE=2
+done
+
+# Pruneing may be a lengthy operation; run it after all backups have completed so they don't wait on it.
+for environment_path in /run/secrets/restic_*
+do
+  [ -f "${environment_path}" ] || continue
+
+  environment_name="$(basename "${environment_path}" | sed 's/^restic_//')"
+
+  (
+    set -a
+    . "${environment_path}"
+    set +a
+
+    [ -n "${RESTIC_REPOSITORY:-}" ] || fatal "'RESTIC_REPOSITORY' is not set in environment '${environment_name}'"
+
+    if [ -n "${RESTIC_KEEP_LAST:-}${RESTIC_KEEP_HOURLY:-}${RESTIC_KEEP_DAILY:-}${RESTIC_KEEP_WEEKLY:-}${RESTIC_KEEP_MONTHLY:-}${RESTIC_KEEP_YEARLY:-}${RESTIC_KEEP_WITHIN:-}" ]
+    then
+      info "pruning restic repository '${environment_name}'"
+      restic prune --quiet \
+        || fatal "failed to prune restic repository '${environment_name}'"
+    fi
+  ) || BACKUP_EXIT_CODE=2
+done
+
+exit "${BACKUP_EXIT_CODE}"
