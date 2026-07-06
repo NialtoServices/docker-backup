@@ -45,13 +45,13 @@ jobs:
             alpine_version: '3.22'
             postgresql_version: '15'
           - tag: postgresql-16
-            alpine_version: '3.23'
+            alpine_version: '3.24'
             postgresql_version: '16'
           - tag: postgresql-17
-            alpine_version: '3.23'
+            alpine_version: '3.24'
             postgresql_version: '17'
           - tag: postgresql-18
-            alpine_version: '3.23'
+            alpine_version: '3.24'
             postgresql_version: '18'
     steps:
       - name: Extract metadata
