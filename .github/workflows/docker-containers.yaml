@@ -24,6 +24,7 @@ jobs:
           - files
           - mariadb-10.11
           - mariadb-11.4
+          - mariadb-11.8
           - postgresql-14
           - postgresql-15
           - postgresql-16
@@ -38,6 +39,9 @@ jobs:
           - tag: mariadb-11.4
             alpine_version: '3.23'
             mariadb_version: '11.4'
+          - tag: mariadb-11.8
+            alpine_version: '3.24'
+            mariadb_version: '11.8'
           - tag: postgresql-14
             alpine_version: '3.20'
             postgresql_version: '14'
@@ -106,6 +110,7 @@ jobs:
           - files
           - mariadb-10.11
           - mariadb-11.4
+          - mariadb-11.8
           - postgresql-14
           - postgresql-15
           - postgresql-16
